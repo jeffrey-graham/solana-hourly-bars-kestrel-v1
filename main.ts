@@ -101,9 +101,10 @@ const activeSlots = new Map<string, ActiveSlot>();
 const symbolCooldownUntil = new Map<string, number>();
 let activeProbe: ComplianceProbe | null = null;
 
-function pushBatchHistory(state: BarsState, bars: readonly Bar[]): void {
+function pushBatchHistory(state: BarsState, bars: readonly Bar[]): Set<string> {
   const barBySymbol = new Map<string, Bar>();
   for (const bar of bars) barBySymbol.set(bar.symbol, bar);
+  const freshSymbols = new Set<string>(barBySymbol.keys());
 
   let retSum = 0;
   let retCnt = 0;
@@ -136,12 +137,12 @@ function pushBatchHistory(state: BarsState, bars: readonly Bar[]): void {
       h.c.push(c);
       h.rng.push((hi - lo) / (o > 1e-12 ? o : 1e-12));
     } else if (h.c.length > 0) {
+      // Carry forward price on a gap bar without pushing synthetic zero range into Parkinson vol
       const last = h.c[h.c.length - 1]!;
       h.o.push(last);
       h.h.push(last);
       h.l.push(last);
       h.c.push(last);
-      h.rng.push(0);
     }
   }
 
@@ -152,6 +153,8 @@ function pushBatchHistory(state: BarsState, bars: readonly Bar[]): void {
     const prev = basketCloses[basketCloses.length - 1]!;
     basketCloses.push(prev * (1 + (retCnt > 0 ? retSum / retCnt : 0)));
   }
+
+  return freshSymbols;
 }
 
 function symbolReturn(sym: string, lookback: number): number {
@@ -289,7 +292,7 @@ await runBars({
       if (fill.status === 'filled') filledTradesCount++;
     }
 
-    pushBatchHistory(state, batch.bars);
+    const freshSymbols = pushBatchHistory(state, batch.bars);
     if (state.warmingUp) return [];
 
     if (state.equity > peakEquity) peakEquity = state.equity;
@@ -350,7 +353,7 @@ await runBars({
       activeSlots.size === 0
     ) {
       const candidates = symbols
-        .filter((sym) => seq >= (symbolCooldownUntil.get(sym) ?? -1) && state.close(sym) !== null)
+        .filter((sym) => freshSymbols.has(sym) && seq >= (symbolCooldownUntil.get(sym) ?? -1) && state.close(sym) !== null)
         .map((sym) => {
           const h = history.get(sym)!;
           const pv = parkinsonVol(sym);
@@ -387,7 +390,7 @@ await runBars({
 
     if (activeProbe === null && filledTradesCount < MIN_TRADES_GUARDRAIL && seq >= PROBE_START_SEQ && seq <= PROBE_END_SEQ) {
       const eligible = symbols
-        .filter((sym) => !activeSlots.has(sym) && state.close(sym) !== null)
+        .filter((sym) => freshSymbols.has(sym) && !activeSlots.has(sym) && state.close(sym) !== null)
         .map((sym) => {
           const imp = Number(state.impactBps(sym, 150_000_000n) ?? 15n) / 10_000;
           const score = -rsiShort(sym, EXIT_RSI_SPAN) / 400 - 400 * imp;
